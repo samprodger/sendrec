@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/sendrec/sendrec/internal/database"
 )
@@ -104,21 +105,87 @@ func formatVTTTimestamp(seconds float64) string {
 	return fmt.Sprintf("%02d:%02d:%02d.%03d", h, m, s, ms)
 }
 
+// Cue limits from the Netflix timed text style guide: 42 characters a line,
+// two lines and 7 seconds a cue. Providers return whole sentences or
+// paragraphs, which are too long to read as one caption.
+const (
+	maxCueLineChars = 42
+	maxCueLines     = 2
+	maxCueSeconds   = 7.0
+)
+
+// splitCues breaks a segment into cues within the limits above. Providers give
+// no word timings, so each cue gets a share of the segment's time in
+// proportion to its length. Lines within a cue are joined with a newline.
+func splitCues(seg TranscriptSegment) []TranscriptSegment {
+	words := strings.Fields(seg.Text)
+	if len(words) == 0 {
+		return []TranscriptSegment{seg}
+	}
+	total := utf8.RuneCountInString(strings.Join(words, " "))
+	maxChars := maxCueLineChars * maxCueLines
+	if dur := seg.End - seg.Start; dur > 0 {
+		// Each cue also takes the time of the space that follows it.
+		if byTime := int(maxCueSeconds*float64(total)/dur) - 1; byTime < maxChars {
+			maxChars = byTime
+		}
+	}
+
+	var cues []TranscriptSegment
+	var lines []string
+	cueChars, consumed := 0, 0
+	flush := func() {
+		consumed = min(consumed+cueChars+1, total)
+		cue := seg
+		cue.Text = strings.Join(lines, "\n")
+		cue.End = seg.Start + (seg.End-seg.Start)*float64(consumed)/float64(total)
+		if n := len(cues); n > 0 {
+			cue.Start = cues[n-1].End
+		}
+		cues = append(cues, cue)
+		lines, cueChars = nil, 0
+	}
+	for _, w := range words {
+		wl := utf8.RuneCountInString(w)
+		if len(lines) > 0 {
+			fits := cueChars+1+wl <= maxChars
+			if fits && utf8.RuneCountInString(lines[len(lines)-1])+1+wl <= maxCueLineChars {
+				lines[len(lines)-1] += " " + w
+				cueChars += 1 + wl
+				continue
+			}
+			if fits && len(lines) < maxCueLines {
+				lines = append(lines, w)
+				cueChars += 1 + wl
+				continue
+			}
+			flush()
+		}
+		lines = append(lines, w)
+		cueChars = wl
+	}
+	flush()
+	cues[len(cues)-1].End = seg.End
+	return cues
+}
+
 func segmentsToVTT(segments []TranscriptSegment) string {
 	var b strings.Builder
 	b.WriteString("WEBVTT\n\n")
-	for _, seg := range segments {
-		b.WriteString(formatVTTTimestamp(seg.Start))
-		b.WriteString(" --> ")
-		b.WriteString(formatVTTTimestamp(seg.End))
-		b.WriteString("\n")
-		if seg.Speaker != "" {
-			b.WriteString("<v ")
-			b.WriteString(seg.Speaker)
-			b.WriteString(">")
+	for _, segment := range segments {
+		for _, seg := range splitCues(segment) {
+			b.WriteString(formatVTTTimestamp(seg.Start))
+			b.WriteString(" --> ")
+			b.WriteString(formatVTTTimestamp(seg.End))
+			b.WriteString("\n")
+			if seg.Speaker != "" {
+				b.WriteString("<v ")
+				b.WriteString(seg.Speaker)
+				b.WriteString(">")
+			}
+			b.WriteString(seg.Text)
+			b.WriteString("\n\n")
 		}
-		b.WriteString(seg.Text)
-		b.WriteString("\n\n")
 	}
 	return b.String()
 }
